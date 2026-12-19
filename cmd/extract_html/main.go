@@ -28,8 +28,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"extract_html/internal/extracthtml"
@@ -76,6 +78,8 @@ func run(
 		"Print paginated category URLs inferred from extracted count (25 per page). Requires -url.",
 	)
 	onlyText := fs.Bool("text", false, "Debug: print text blocks for -selector matches (not JSON)")
+	findRange := fs.String("find-range", "", "Find CSS selectors for numeric text in inclusive MIN:MAX (URL or stdin)")
+	findText := fs.String("find-text", "", "Find CSS selectors by literal text snippet (case-insensitive, URL or stdin)")
 	debugSelector := fs.String("selector", "", "Debug: CSS selector to print matches for (not JSON)")
 	mappingsPath := fs.String("mappings", "", "Path to mappings JSON file (required for JSON extraction)")
 	urlFlag := fs.String("url", "", "Optional: fetch HTML from URL instead of stdin")
@@ -87,6 +91,59 @@ func run(
 	}
 
 	loader := extracthtml.NewLoader(httpClient, *timeout)
+
+	rangeRequested, textRequested := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "find-range":
+			rangeRequested = true
+		case "find-text":
+			textRequested = true
+		}
+	})
+	if rangeRequested || textRequested {
+		if (rangeRequested && textRequested) || *debugSelector != "" || *mappingsPath != "" ||
+			*dirFlag != "" || *printCategoryURLs || *onlyText {
+			fmt.Fprintln(stderr, "use one of -find-range or -find-text with -url or stdin and optional -timeout")
+			return 2
+		}
+		var lo, hi float64
+		if rangeRequested {
+			left, right, ok := strings.Cut(*findRange, ":")
+			var errLo, errHi error
+			lo, errLo = extracthtml.ParseRangeNumber(left)
+			hi, errHi = extracthtml.ParseRangeNumber(right)
+			if !ok || errLo != nil || errHi != nil || math.IsNaN(lo) || math.IsNaN(hi) ||
+				math.IsInf(lo, 0) || math.IsInf(hi, 0) || lo > hi {
+				fmt.Fprintln(stderr, "expected -find-range MIN:MAX with finite MIN <= MAX")
+				return 2
+			}
+		} else if strings.TrimSpace(*findText) == "" {
+			fmt.Fprintln(stderr, "-find-text requires a nonempty snippet")
+			return 2
+		}
+		html, err := loader.Load(ctx, extracthtml.Input{URL: *urlFlag, Stdin: stdin})
+		if err != nil {
+			fmt.Fprintf(stderr, "load html: %v\n", err)
+			return 1
+		}
+		var hits any
+		if textRequested {
+			hits, err = extracthtml.FindText(html, *findText)
+		} else {
+			hits, err = extracthtml.FindRange(html, lo, hi)
+		}
+		if err == nil {
+			enc := json.NewEncoder(stdout)
+			enc.SetEscapeHTML(false)
+			err = enc.Encode(hits)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "find selectors: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
 	// Debug selector mode needs HTML input (stdin or url) but NOT mappings.
 	if *debugSelector != "" {
